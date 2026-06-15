@@ -27,6 +27,13 @@
 
 #include "xxhash.h"
 
+/* crash hook function pointer -- only active when TIDESDB_TEST_CRASH_HOOKS is
+ * defined.  tests set this to a callback that may _exit() to simulate a crash
+ * at a named instrumentation point.  NULL by default (no-op). */
+#ifdef TIDESDB_TEST_CRASH_HOOKS
+tdb_crash_hook_fn_t tdb_crash_hook_fn = NULL;
+#endif
+
 /* read profiling macros */
 #ifdef TDB_ENABLE_READ_PROFILING
 #define PROFILE_INC(db, field)      atomic_fetch_add(&(db)->read_stats.field, 1)
@@ -28470,6 +28477,47 @@ static int tidesdb_unified_memtable_rotate(tidesdb_t *db)
     return TDB_SUCCESS;
 }
 
+/**
+ * tidesdb_txn_commit
+ * commit a transaction, making all buffered writes durable and visible.
+ *
+ * COMMIT CHAIN (write → commit → recovery → read):
+ *
+ *   1. conflict detection (isolation-level dependent)
+ *   2. sequence number: commit_seq = atomic_fetch_add(global_seq, 1)
+ *      -- one global seq per transaction, shared across all CFs
+ *   3. mark IN_PROGRESS in commit_status ring buffer (65536 slots)
+ *   4. WAL write + memtable apply:
+ *      per-CF mode:  for each CF sequentially {write per-CF WAL; apply to skip list}
+ *      unified mode: write single unified WAL (all CFs); apply to shared skip list
+ *   5. mark COMMITTED + seq_cst fence
+ *   6. invoke commit hooks
+ *
+ * ATOMICITY NOTE (per-CF WAL mode):
+ *   step 4 loops over CFs sequentially.  a hard crash between CFs leaves earlier
+ *   CFs with committed WAL entries that later CFs never received.  recovery
+ *   replays each CF's WAL independently, so the transaction appears partially
+ *   committed -- some CFs have the new values, others retain the old values.
+ *   this is a known limitation of per-CF WAL mode; unified WAL mode writes all
+ *   CFs in a single batch and is atomic by design.
+ *
+ *   see tidesdb_recover_database() for recovery-side documentation and the
+ *   test_crash_recovery_multi_cf_* regression tests for reproductions.
+ *
+ * EDGE CASES WHERE "LOOKS SUCCESSFUL BUT DIDN'T TAKE EFFECT":
+ *   1. partial multi-CF WAL write (per-CF mode) -- crash between CF WAL writes
+ *   2. flush race during commit -- memtable rotated between CFs, SSTable has
+ *      data for some CFs but crash loses others
+ *   3. commit_status ring buffer -- all recovered seqs backfilled as COMMITTED,
+ *      making partial transactions appear fully committed to readers
+ *   4. sequence number gap -- global_seq advances past partial seq, new writes
+ *      get correct seqs but cross-CF visibility is inconsistent
+ *   5. compaction GC -- post-recovery compaction may remove versions still
+ *      needed for cross-CF consistency
+ *
+ * @param txn transaction to commit
+ * @return TDB_SUCCESS on success, error code on failure
+ */
 int tidesdb_txn_commit(tidesdb_txn_t *txn)
 {
     if (!txn || txn->is_committed || txn->is_aborted) return TDB_ERR_INVALID_ARGS;
@@ -28840,6 +28888,14 @@ int tidesdb_txn_commit(tidesdb_txn_t *txn)
                 goto cleanup_error_result;
             }
         }
+
+        /* crash hook instrumentation point -- fires after this CF's WAL write and
+         * memtable apply are complete but before the next CF is processed.  tests
+         * use this to simulate a hard crash mid-commit, leaving earlier CFs with
+         * committed WAL entries while later CFs have none.  this is the core of the
+         * partial-commit bug in per-CF WAL mode (see edge case documentation in
+         * tidesdb_recover_database).  no-op in production builds. */
+        TDB_CRASH_CHECK("after_cf_commit", cf_idx);
     }
 
     /**** second pass is we release refs and trigger flushes. deferred from the first loop
@@ -33299,7 +33355,46 @@ static int tidesdb_unified_wal_recover(tidesdb_t *db)
 
 /**
  * tidesdb_recover_database
- * recover entire database from disk
+ * recover entire database from disk after crash or restart.
+ *
+ * RECOVERY CHAIN:
+ *   1. scan db_path for CF subdirectories
+ *   2. for each CF: tidesdb_recover_column_family(cf)
+ *      a. tidesdb_recover_wals(cf) -- replay WAL entries into skip lists
+ *         with their ORIGINAL sequence numbers (not new ones)
+ *      b. tidesdb_recover_sstables(cf) -- load SSTable metadata from MANIFEST
+ *      c. tidesdb_scan_max_sequence(cf) -- find max seq across all sources
+ *      d. global_seq = max(all CFs' max_seq) + 1
+ *      e. backfill commit_status ring buffer: mark all recovered seqs as COMMITTED
+ *   3. if unified memtable mode: tidesdb_unified_wal_recover(db)
+ *
+ * LIMITATION -- PER-CF INDEPENDENT RECOVERY:
+ *   each CF's WAL is replayed independently.  if a multi-CF transaction in
+ *   per-CF WAL mode crashed after writing some CFs' WALs but not others,
+ *   recovery sees committed data in some CFs and not others.  the commit_status
+ *   ring buffer is backfilled based on the MAX of all CFs' sequences, so the
+ *   partially-written transaction's seq appears COMMITTED even though only some
+ *   CFs have the data.
+ *
+ *   this produces the "partial commit" phenomenon:
+ *     - CF-A (WAL was written before crash)  → reads return new value
+ *     - CF-B (WAL was NOT written)           → reads return old value
+ *   the transaction appears partially committed, violating atomicity.
+ *
+ *   unified WAL mode does NOT have this problem because all CFs' ops are in a
+ *   single WAL batch -- either the entire batch is present or none of it.
+ *
+ * EDGE CASES:
+ *   1. partial multi-CF WAL write -- see tidesdb_txn_commit() documentation
+ *   2. flush race -- if CF-A's memtable was flushed before crash, the data
+ *      survives in an SSTable (not WAL), but CF-B's data was never written
+ *   3. commit_status backfill -- all seqs from (max_seq - 65536 + 1) to max_seq
+ *      are marked COMMITTED, including partially-recovered transactions
+ *   4. sequence gap -- global_seq = max + 1, new writes get correct seqs, but
+ *      the missing CF data creates a visibility gap at the partial seq
+ *   5. compaction GC -- compaction after recovery may merge SSTables and remove
+ *      old versions; if cross-CF max_seq differs, GC decisions may be incorrect
+ *
  * @param db database to recover
  * @return error code
  */

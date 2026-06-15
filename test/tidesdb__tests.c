@@ -30404,6 +30404,934 @@ static void test_crash_recovery_no_clean_close(void)
     (void)remove_directory(CRASH_RECOVERY_DB_PATH);
 }
 
+/* ---------------------------------------------------------------------------
+ * cross-CF partial-commit crash recovery regression tests
+ *
+ * these tests reproduce the scenario where a multi-CF transaction in per-CF WAL
+ * mode crashes between column family WAL writes, leaving some CFs with the new
+ * committed data and others without -- an atomicity violation.
+ *
+ * architecture background:
+ *   tidesdb_txn_commit() in per-CF mode loops sequentially over each CF,
+ *   writing that CF's WAL and applying ops to its memtable before moving to the
+ *   next CF.  a hard crash between CFs leaves earlier CFs with committed WAL
+ *   entries that later CFs never received.  during recovery each CF replays
+ *   its WAL independently, so the partially-written transaction appears
+ *   committed for some CFs but not others.
+ *
+ *   unified WAL mode writes all CFs' ops in a single WAL batch, so a crash
+ *   either has the entire transaction or none of it -- atomic by design.
+ *
+ * edge cases documented here:
+ *   1. partial multi-CF WAL write (per-CF mode) -- the core atomicity violation
+ *   2. flush race during commit -- data survives in SSTable for some CFs, lost
+ *      for others when the crash coincides with a memtable rotation
+ *   3. commit status ring buffer -- all recovered seqs are backfilled as
+ *      COMMITTED, making the partial transaction appear fully committed
+ *   4. sequence number gap -- global_seq advances past the partial seq, new
+ *      writes get correct seqs but cross-CF visibility is inconsistent
+ *   5. compaction interaction -- post-recovery compaction must not GC versions
+ *      that are still needed for cross-CF consistency
+ *
+ * all tests use the fork+_exit() pattern (via tdb_spawn_wait) for true crash
+ * simulation, matching the existing test_crash_recovery_no_clean_close design.
+ * crash hooks (TDB_CRASH_CHECK in tidesdb.c) let the child _exit() at a precise
+ * point in the commit loop.
+ * --------------------------------------------------------------------------- */
+#define PARTIAL_COMMIT_DB_PATH     "./test_tidesdb_partial_commit"
+#define PARTIAL_COMMIT_CHILD_ARG   "__partial_commit_child"
+#define PARTIAL_COMMIT_NUM_CFS     2
+#define PARTIAL_COMMIT_WRITE_BUF   65536
+#define PARTIAL_COMMIT_KEY_PREFIX  "atomicity_key"
+#define PARTIAL_COMMIT_VAL_OLD     "old_value_baseline"
+#define PARTIAL_COMMIT_VAL_NEW     "new_value_committed"
+
+/* crash hook state -- used by child workload to count instrumentation hits and
+ * _exit() at the right point.  file-scope because the crash hook callback is
+ * invoked from library code (tidesdb_txn_commit), not from test code. */
+static int g_partial_crash_cf_index;   /* crash when this cf_index is reached */
+static int g_partial_crash_hit_count;  /* how many times the hook has fired */
+static int g_partial_crash_after_hits; /* _exit after this many hits (0=first) */
+
+static void partial_commit_crash_hook(const char *point, int cf_index)
+{
+    if (strcmp(point, "after_cf_commit") == 0 && cf_index == g_partial_crash_cf_index)
+    {
+        g_partial_crash_hit_count++;
+        if (g_partial_crash_hit_count > g_partial_crash_after_hits)
+        {
+            _exit(0); /* simulate crash: WAL written for CF[0..cf_index], not CF[cf_index+1..] */
+        }
+    }
+}
+
+/* child workload for partial commit tests.
+ * opens DB, creates num_cfs CFs, writes baseline values (one txn per CF),
+ * then commits a single multi-CF transaction that writes new values to all CFs.
+ * the crash hook fires after cf_index 0's WAL write + memtable apply, before
+ * cf_index 1's WAL is written.  _exit(0) simulates a hard crash.
+ *
+ * exit codes:
+ *   0  = crash hook fired successfully (expected)
+ *   1  = commit completed without crash (unexpected -- hook didn't fire)
+ *   2+ = setup errors */
+static void partial_commit_child_workload(int unified, int num_cfs, int crash_after_hits)
+{
+    tidesdb_config_t config = tidesdb_default_config();
+    config.db_path = (char *)PARTIAL_COMMIT_DB_PATH;
+    config.log_level = TDB_LOG_ERROR;
+    config.unified_memtable = unified;
+    config.unified_memtable_write_buffer_size = PARTIAL_COMMIT_WRITE_BUF;
+    config.unified_memtable_sync_mode = TDB_SYNC_FULL;
+
+    tidesdb_t *db = NULL;
+    if (tidesdb_open(&config, &db) != 0) _exit(2);
+
+    tidesdb_column_family_t *cfs[8];
+    for (int c = 0; c < num_cfs; c++)
+    {
+        tidesdb_column_family_config_t cf_config = tidesdb_default_column_family_config();
+        cf_config.write_buffer_size = PARTIAL_COMMIT_WRITE_BUF;
+        cf_config.compression_algorithm = TDB_COMPRESS_NONE;
+        cf_config.sync_mode = TDB_SYNC_FULL;
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        if (tidesdb_create_column_family(db, name, &cf_config) != 0) _exit(3);
+        cfs[c] = tidesdb_get_column_family(db, name);
+        if (!cfs[c]) _exit(4);
+    }
+
+    /* phase 1: write baseline values -- one committed transaction per CF so
+     * each CF has a known "old" value that survives recovery independently */
+    for (int c = 0; c < num_cfs; c++)
+    {
+        tidesdb_txn_t *txn = NULL;
+        if (tidesdb_txn_begin(db, &txn) != 0) _exit(5);
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_OLD,
+                            strlen(PARTIAL_COMMIT_VAL_OLD) + 1, 0) != 0)
+            _exit(6);
+        if (tidesdb_txn_commit(txn) != 0) _exit(7);
+        tidesdb_txn_free(txn);
+    }
+
+    /* phase 2: arm the crash hook, then commit a multi-CF transaction.
+     * the hook fires after each CF's WAL write + memtable apply.  with
+     * crash_after_hits=0, _exit() fires on the FIRST hit (after CF[0]).
+     * in per-CF mode this leaves CF[0]'s WAL with the new data and CF[1..]
+     * without.  in unified mode the entire batch is one WAL write so the
+     * hook fires after the single unified write. */
+    g_partial_crash_cf_index = 0;
+    g_partial_crash_hit_count = 0;
+    g_partial_crash_after_hits = crash_after_hits;
+    tdb_crash_hook_fn = partial_commit_crash_hook;
+
+    tidesdb_txn_t *txn = NULL;
+    if (tidesdb_txn_begin(db, &txn) != 0) _exit(8);
+    for (int c = 0; c < num_cfs; c++)
+    {
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_NEW,
+                            strlen(PARTIAL_COMMIT_VAL_NEW) + 1, 0) != 0)
+            _exit(9);
+    }
+    int commit_result = tidesdb_txn_commit(txn);
+    tidesdb_txn_free(txn);
+
+    /* if we reach here the commit completed without the crash hook firing.
+     * in per-CF mode with num_cfs >= 2 this is unexpected (the hook should
+     * have fired after CF[0]).  in unified mode with num_cfs=1 or after all
+     * CFs processed, this is normal. */
+    (void)commit_result;
+    _exit(1); /* signal: crash hook did not fire */
+}
+
+static int partial_commit_spawn_child(int unified, int num_cfs, int crash_after_hits)
+{
+    char unified_arg[8], num_cfs_arg[8], crash_arg[8];
+    snprintf(unified_arg, sizeof(unified_arg), "%d", unified);
+    snprintf(num_cfs_arg, sizeof(num_cfs_arg), "%d", num_cfs);
+    snprintf(crash_arg, sizeof(crash_arg), "%d", crash_after_hits);
+
+    char *child_argv[] = {(char *)g_test_argv0, (char *)PARTIAL_COMMIT_CHILD_ARG,
+                          unified_arg, num_cfs_arg, crash_arg, NULL};
+    return tdb_spawn_wait(g_test_argv0, child_argv);
+}
+
+/* verify cross-CF atomicity after crash recovery.
+ * returns the number of CFs that have the NEW value for each key.
+ * for atomic commits: either all CFs have NEW (count == num_cfs) or
+ * all have OLD (count == 0).  a mixed count indicates partial commit. */
+static int verify_partial_commit(int unified, int num_cfs)
+{
+    tidesdb_config_t config = tidesdb_default_config();
+    config.db_path = (char *)PARTIAL_COMMIT_DB_PATH;
+    config.log_level = TDB_LOG_ERROR;
+    config.unified_memtable = unified;
+
+    tidesdb_t *db = NULL;
+    ASSERT_EQ(tidesdb_open(&config, &db), 0);
+    ASSERT_TRUE(db != NULL);
+
+    int new_value_count = 0;
+    for (int c = 0; c < num_cfs; c++)
+    {
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        tidesdb_column_family_t *cf = tidesdb_get_column_family(db, name);
+        ASSERT_TRUE(cf != NULL);
+
+        tidesdb_txn_t *txn = NULL;
+        ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_READ_COMMITTED, &txn), 0);
+
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        uint8_t *value = NULL;
+        size_t value_size = 0;
+        int get_result = tidesdb_txn_get(txn, cf, (uint8_t *)key, strlen(key) + 1,
+                                         &value, &value_size);
+
+        if (get_result == 0 && value != NULL)
+        {
+            if (value_size == strlen(PARTIAL_COMMIT_VAL_NEW) + 1 &&
+                memcmp(value, PARTIAL_COMMIT_VAL_NEW, value_size) == 0)
+            {
+                new_value_count++;
+            }
+            else if (value_size == strlen(PARTIAL_COMMIT_VAL_OLD) + 1 &&
+                     memcmp(value, PARTIAL_COMMIT_VAL_OLD, value_size) == 0)
+            {
+                /* old value -- not counted */
+            }
+            free(value);
+        }
+        tidesdb_txn_free(txn);
+    }
+
+    ASSERT_EQ(tidesdb_close(db), 0);
+    return new_value_count;
+}
+
+/* test 1: per-CF WAL partial commit -- the core bug reproduction.
+ * crashes after CF[0]'s WAL write, before CF[1]'s WAL write.
+ * documents the atomicity violation: CF[0] has NEW, CF[1] has OLD. */
+static void test_crash_recovery_multi_cf_partial_commit(void)
+{
+    if (is_running_under_qemu())
+    {
+        printf("  SKIPPED (QEMU emulation)\n");
+        return;
+    }
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+
+    int exit_code = partial_commit_spawn_child(0 /* per-CF */, PARTIAL_COMMIT_NUM_CFS, 0);
+    ASSERT_EQ(exit_code, 0); /* crash hook fired */
+
+    int new_count = verify_partial_commit(0, PARTIAL_COMMIT_NUM_CFS);
+
+    /* the partial commit bug: CF[0] has the new value (WAL was written before
+     * crash), CF[1] still has the old value (WAL was never written).
+     *
+     * once the bug is fixed (e.g. by switching to a two-phase commit protocol
+     * or a single unified WAL for multi-CF transactions), this assertion should
+     * change to: new_count == 0 || new_count == PARTIAL_COMMIT_NUM_CFS */
+    ASSERT_TRUE(new_count > 0 && new_count < PARTIAL_COMMIT_NUM_CFS);
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+}
+
+/* test 2: unified WAL -- control test, must be atomic.
+ * in unified mode the WAL write is a single batch for all CFs, so the crash
+ * hook (which only instruments the per-CF commit loop) does not apply.
+ * instead this test verifies that a complete unified WAL commit followed by
+ * a hard crash (_exit without tidesdb_close) recovers all CFs atomically. */
+static void unified_atomic_child_workload(void)
+{
+    tidesdb_config_t config = tidesdb_default_config();
+    config.db_path = (char *)PARTIAL_COMMIT_DB_PATH;
+    config.log_level = TDB_LOG_ERROR;
+    config.unified_memtable = 1;
+    config.unified_memtable_write_buffer_size = PARTIAL_COMMIT_WRITE_BUF;
+    config.unified_memtable_sync_mode = TDB_SYNC_FULL;
+
+    tidesdb_t *db = NULL;
+    if (tidesdb_open(&config, &db) != 0) _exit(2);
+
+    tidesdb_column_family_t *cfs[PARTIAL_COMMIT_NUM_CFS];
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        tidesdb_column_family_config_t cf_config = tidesdb_default_column_family_config();
+        cf_config.write_buffer_size = PARTIAL_COMMIT_WRITE_BUF;
+        cf_config.compression_algorithm = TDB_COMPRESS_NONE;
+        cf_config.sync_mode = TDB_SYNC_FULL;
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        if (tidesdb_create_column_family(db, name, &cf_config) != 0) _exit(3);
+        cfs[c] = tidesdb_get_column_family(db, name);
+        if (!cfs[c]) _exit(4);
+    }
+
+    /* write baseline */
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        tidesdb_txn_t *txn = NULL;
+        if (tidesdb_txn_begin(db, &txn) != 0) _exit(5);
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_OLD,
+                            strlen(PARTIAL_COMMIT_VAL_OLD) + 1, 0) != 0)
+            _exit(6);
+        if (tidesdb_txn_commit(txn) != 0) _exit(7);
+        tidesdb_txn_free(txn);
+    }
+
+    /* commit multi-CF transaction (unified WAL = single batch, atomic) */
+    tidesdb_txn_t *txn = NULL;
+    if (tidesdb_txn_begin(db, &txn) != 0) _exit(8);
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_NEW,
+                            strlen(PARTIAL_COMMIT_VAL_NEW) + 1, 0) != 0)
+            _exit(9);
+    }
+    if (tidesdb_txn_commit(txn) != 0) _exit(10);
+    tidesdb_txn_free(txn);
+
+    /* crash without tidesdb_close -- the unified WAL was fsynced (SYNC_FULL),
+     * so the entire transaction batch is durable on disk. recovery should
+     * replay it atomically for all CFs. */
+    _exit(0);
+}
+
+static void test_crash_recovery_multi_cf_unified_atomic(void)
+{
+    if (is_running_under_qemu())
+    {
+        printf("  SKIPPED (QEMU emulation)\n");
+        return;
+    }
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+
+    char *child_argv[] = {(char *)g_test_argv0, (char *)"__unified_atomic_child", NULL};
+    int exit_code = tdb_spawn_wait(g_test_argv0, child_argv);
+    ASSERT_EQ(exit_code, 0);
+
+    int new_count = verify_partial_commit(1, PARTIAL_COMMIT_NUM_CFS);
+
+    /* unified WAL is atomic: the entire batch was one WAL write, so either
+     * all CFs have the new value or all have the old value.  since SYNC_FULL
+     * was used, the WAL was fsynced before the crash, so all CFs should
+     * have the new value. */
+    ASSERT_EQ(new_count, PARTIAL_COMMIT_NUM_CFS);
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+}
+
+/* child workload for the flush-interaction variant.  writes enough data to
+ * trigger memtable flush, then commits a multi-CF transaction with the crash
+ * hook armed.  tests edge case 2: flush race during commit. */
+static void partial_commit_flush_child_workload(void)
+{
+    tidesdb_config_t config = tidesdb_default_config();
+    config.db_path = (char *)PARTIAL_COMMIT_DB_PATH;
+    config.log_level = TDB_LOG_ERROR;
+    config.unified_memtable = 0; /* per-CF mode */
+    config.num_flush_threads = 2;
+
+    tidesdb_t *db = NULL;
+    if (tidesdb_open(&config, &db) != 0) _exit(2);
+
+    /* use tiny write buffer to trigger frequent flushes */
+    const int tiny_buffer = 4096;
+    tidesdb_column_family_t *cfs[PARTIAL_COMMIT_NUM_CFS];
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        tidesdb_column_family_config_t cf_config = tidesdb_default_column_family_config();
+        cf_config.write_buffer_size = tiny_buffer;
+        cf_config.compression_algorithm = TDB_COMPRESS_NONE;
+        cf_config.sync_mode = TDB_SYNC_FULL;
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        if (tidesdb_create_column_family(db, name, &cf_config) != 0) _exit(3);
+        cfs[c] = tidesdb_get_column_family(db, name);
+        if (!cfs[c]) _exit(4);
+    }
+
+    /* write enough data to trigger at least one flush per CF */
+    for (int i = 0; i < 50; i++)
+    {
+        for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+        {
+            tidesdb_txn_t *txn = NULL;
+            if (tidesdb_txn_begin(db, &txn) != 0) _exit(5);
+            char key[64], val[128];
+            snprintf(key, sizeof(key), "fill_%d_%d", c, i);
+            snprintf(val, sizeof(val), "fill_value_%d_%d_padding_to_fill_buffer", c, i);
+            if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                                (uint8_t *)val, strlen(val) + 1, 0) != 0)
+                _exit(6);
+            if (tidesdb_txn_commit(txn) != 0) _exit(7);
+            tidesdb_txn_free(txn);
+        }
+    }
+
+    /* write baseline for the atomicity check keys */
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        tidesdb_txn_t *txn = NULL;
+        if (tidesdb_txn_begin(db, &txn) != 0) _exit(5);
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_OLD,
+                            strlen(PARTIAL_COMMIT_VAL_OLD) + 1, 0) != 0)
+            _exit(6);
+        if (tidesdb_txn_commit(txn) != 0) _exit(7);
+        tidesdb_txn_free(txn);
+    }
+
+    /* arm crash hook and commit multi-CF transaction */
+    g_partial_crash_cf_index = 0;
+    g_partial_crash_hit_count = 0;
+    g_partial_crash_after_hits = 0;
+    tdb_crash_hook_fn = partial_commit_crash_hook;
+
+    tidesdb_txn_t *txn = NULL;
+    if (tidesdb_txn_begin(db, &txn) != 0) _exit(8);
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_NEW,
+                            strlen(PARTIAL_COMMIT_VAL_NEW) + 1, 0) != 0)
+            _exit(9);
+    }
+    tidesdb_txn_commit(txn);
+    tidesdb_txn_free(txn);
+
+    _exit(1);
+}
+
+/* test 3: per-CF WAL + concurrent flush -- tests edge case 2.
+ * verifies that even when some data has been flushed to SSTables, the
+ * cross-CF atomicity violation pattern is the same. */
+static void test_crash_recovery_multi_cf_with_flush(void)
+{
+    if (is_running_under_qemu())
+    {
+        printf("  SKIPPED (QEMU emulation)\n");
+        return;
+    }
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+
+    char *child_argv[] = {(char *)g_test_argv0, (char *)"__partial_commit_flush_child", NULL};
+    int exit_code = tdb_spawn_wait(g_test_argv0, child_argv);
+    ASSERT_EQ(exit_code, 0);
+
+    int new_count = verify_partial_commit(0, PARTIAL_COMMIT_NUM_CFS);
+
+    /* same atomicity violation as test 1, even with flush activity.
+     * the flush doesn't change the outcome because the crash happens
+     * during the commit loop, after WAL write but before all CFs are done. */
+    ASSERT_TRUE(new_count > 0 && new_count < PARTIAL_COMMIT_NUM_CFS);
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+}
+
+/* child workload for the stress variant.  commits multiple multi-CF
+ * transactions, with the crash hook firing on the Nth hit.  tests that the
+ * partial-commit pattern is consistent regardless of which transaction is
+ * interrupted. */
+static void partial_commit_stress_child_workload(void)
+{
+    tidesdb_config_t config = tidesdb_default_config();
+    config.db_path = (char *)PARTIAL_COMMIT_DB_PATH;
+    config.log_level = TDB_LOG_ERROR;
+    config.unified_memtable = 0;
+
+    tidesdb_t *db = NULL;
+    if (tidesdb_open(&config, &db) != 0) _exit(2);
+
+    const int num_cfs = 4;
+    tidesdb_column_family_t *cfs[4];
+    for (int c = 0; c < num_cfs; c++)
+    {
+        tidesdb_column_family_config_t cf_config = tidesdb_default_column_family_config();
+        cf_config.write_buffer_size = PARTIAL_COMMIT_WRITE_BUF;
+        cf_config.compression_algorithm = TDB_COMPRESS_NONE;
+        cf_config.sync_mode = TDB_SYNC_FULL;
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        if (tidesdb_create_column_family(db, name, &cf_config) != 0) _exit(3);
+        cfs[c] = tidesdb_get_column_family(db, name);
+        if (!cfs[c]) _exit(4);
+    }
+
+    /* write baseline */
+    for (int c = 0; c < num_cfs; c++)
+    {
+        tidesdb_txn_t *txn = NULL;
+        if (tidesdb_txn_begin(db, &txn) != 0) _exit(5);
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_OLD,
+                            strlen(PARTIAL_COMMIT_VAL_OLD) + 1, 0) != 0)
+            _exit(6);
+        if (tidesdb_txn_commit(txn) != 0) _exit(7);
+        tidesdb_txn_free(txn);
+    }
+
+    /* commit several multi-CF transactions successfully */
+    for (int i = 0; i < 5; i++)
+    {
+        tidesdb_txn_t *txn = NULL;
+        if (tidesdb_txn_begin(db, &txn) != 0) _exit(8);
+        for (int c = 0; c < num_cfs; c++)
+        {
+            char key[64], val[64];
+            snprintf(key, sizeof(key), "stress_%d_%d", i, c);
+            snprintf(val, sizeof(val), "stress_val_%d_%d", i, c);
+            if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                                (uint8_t *)val, strlen(val) + 1, 0) != 0)
+                _exit(9);
+        }
+        if (tidesdb_txn_commit(txn) != 0) _exit(10);
+        tidesdb_txn_free(txn);
+    }
+
+    /* arm crash hook -- crash on the FIRST multi-CF commit after arming.
+     * this overwrites the baseline keys with new values, but only in CF[0]. */
+    g_partial_crash_cf_index = 0;
+    g_partial_crash_hit_count = 0;
+    g_partial_crash_after_hits = 0;
+    tdb_crash_hook_fn = partial_commit_crash_hook;
+
+    tidesdb_txn_t *txn = NULL;
+    if (tidesdb_txn_begin(db, &txn) != 0) _exit(11);
+    for (int c = 0; c < num_cfs; c++)
+    {
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_NEW,
+                            strlen(PARTIAL_COMMIT_VAL_NEW) + 1, 0) != 0)
+            _exit(12);
+    }
+    tidesdb_txn_commit(txn);
+    tidesdb_txn_free(txn);
+
+    _exit(1);
+}
+
+/* test 4: per-CF WAL stress -- multiple prior transactions + partial commit.
+ * verifies that the stress transactions (which committed fully) are recovered
+ * correctly across all CFs, and only the final transaction shows partial
+ * commit. */
+static void test_crash_recovery_multi_cf_stress(void)
+{
+    if (is_running_under_qemu())
+    {
+        printf("  SKIPPED (QEMU emulation)\n");
+        return;
+    }
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+
+    char *child_argv[] = {(char *)g_test_argv0, (char *)"__partial_commit_stress_child", NULL};
+    int exit_code = tdb_spawn_wait(g_test_argv0, child_argv);
+    ASSERT_EQ(exit_code, 0);
+
+    /* reopen and verify */
+    tidesdb_config_t config = tidesdb_default_config();
+    config.db_path = (char *)PARTIAL_COMMIT_DB_PATH;
+    config.log_level = TDB_LOG_ERROR;
+
+    tidesdb_t *db = NULL;
+    ASSERT_EQ(tidesdb_open(&config, &db), 0);
+    ASSERT_TRUE(db != NULL);
+
+    const int num_cfs = 4;
+
+    /* verify stress transactions: all 5 stress keys must be present in all CFs.
+     * these committed fully before the crash, so they should be atomic. */
+    for (int c = 0; c < num_cfs; c++)
+    {
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        tidesdb_column_family_t *cf = tidesdb_get_column_family(db, name);
+        ASSERT_TRUE(cf != NULL);
+
+        for (int i = 0; i < 5; i++)
+        {
+            tidesdb_txn_t *txn = NULL;
+            ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_READ_COMMITTED, &txn), 0);
+            char key[64], expected_val[64];
+            snprintf(key, sizeof(key), "stress_%d_%d", i, c);
+            snprintf(expected_val, sizeof(expected_val), "stress_val_%d_%d", i, c);
+            uint8_t *value = NULL;
+            size_t value_size = 0;
+            ASSERT_EQ(tidesdb_txn_get(txn, cf, (uint8_t *)key, strlen(key) + 1,
+                                      &value, &value_size),
+                      0);
+            ASSERT_TRUE(value != NULL);
+            ASSERT_EQ(value_size, strlen(expected_val) + 1);
+            ASSERT_EQ(memcmp(value, expected_val, value_size), 0);
+            free(value);
+            tidesdb_txn_free(txn);
+        }
+    }
+
+    /* verify the partial-commit transaction: same atomicity violation as test 1.
+     * CF[0] has NEW, CF[1..3] have OLD. */
+    int new_count = 0;
+    for (int c = 0; c < num_cfs; c++)
+    {
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        tidesdb_column_family_t *cf = tidesdb_get_column_family(db, name);
+        ASSERT_TRUE(cf != NULL);
+
+        tidesdb_txn_t *txn = NULL;
+        ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_READ_COMMITTED, &txn), 0);
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        uint8_t *value = NULL;
+        size_t value_size = 0;
+        ASSERT_EQ(tidesdb_txn_get(txn, cf, (uint8_t *)key, strlen(key) + 1,
+                                  &value, &value_size),
+                  0);
+        ASSERT_TRUE(value != NULL);
+        if (value_size == strlen(PARTIAL_COMMIT_VAL_NEW) + 1 &&
+            memcmp(value, PARTIAL_COMMIT_VAL_NEW, value_size) == 0)
+        {
+            new_count++;
+        }
+        free(value);
+        tidesdb_txn_free(txn);
+    }
+    ASSERT_TRUE(new_count > 0 && new_count < num_cfs);
+
+    ASSERT_EQ(tidesdb_close(db), 0);
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+}
+
+/* test 5: post-recovery writes -- verifies that after a partial-commit crash,
+ * new transactions get correct sequence numbers and cross-CF reads remain
+ * consistent.  documents edge case 4: sequence number gap after partial
+ * recovery. */
+static void test_crash_recovery_post_recovery_writes(void)
+{
+    if (is_running_under_qemu())
+    {
+        printf("  SKIPPED (QEMU emulation)\n");
+        return;
+    }
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+
+    int exit_code = partial_commit_spawn_child(0, PARTIAL_COMMIT_NUM_CFS, 0);
+    ASSERT_EQ(exit_code, 0);
+
+    /* reopen and write new data on top of the partially-recovered state */
+    tidesdb_config_t config = tidesdb_default_config();
+    config.db_path = (char *)PARTIAL_COMMIT_DB_PATH;
+    config.log_level = TDB_LOG_ERROR;
+
+    tidesdb_t *db = NULL;
+    ASSERT_EQ(tidesdb_open(&config, &db), 0);
+    ASSERT_TRUE(db != NULL);
+
+    tidesdb_column_family_t *cfs[PARTIAL_COMMIT_NUM_CFS];
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        cfs[c] = tidesdb_get_column_family(db, name);
+        ASSERT_TRUE(cfs[c] != NULL);
+    }
+
+    /* write a new multi-CF transaction that overwrites the partial keys */
+    const char *post_recovery_val = "post_recovery_value";
+    {
+        tidesdb_txn_t *txn = NULL;
+        ASSERT_EQ(tidesdb_txn_begin(db, &txn), 0);
+        for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+        {
+            char key[64];
+            snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+            ASSERT_EQ(tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                                      (uint8_t *)post_recovery_val,
+                                      strlen(post_recovery_val) + 1, 0),
+                      0);
+        }
+        ASSERT_EQ(tidesdb_txn_commit(txn), 0);
+        tidesdb_txn_free(txn);
+    }
+
+    /* verify: all CFs now have the post-recovery value */
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        tidesdb_txn_t *txn = NULL;
+        ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_READ_COMMITTED, &txn), 0);
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        uint8_t *value = NULL;
+        size_t value_size = 0;
+        ASSERT_EQ(tidesdb_txn_get(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                                  &value, &value_size),
+                  0);
+        ASSERT_TRUE(value != NULL);
+        ASSERT_EQ(value_size, strlen(post_recovery_val) + 1);
+        ASSERT_EQ(memcmp(value, post_recovery_val, value_size), 0);
+        free(value);
+        tidesdb_txn_free(txn);
+    }
+
+    ASSERT_EQ(tidesdb_close(db), 0);
+
+    /* reopen one more time to verify persistence across restarts */
+    {
+        tidesdb_t *db2 = NULL;
+        ASSERT_EQ(tidesdb_open(&config, &db2), 0);
+        for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+        {
+            char name[32];
+            snprintf(name, sizeof(name), "pcf_%d", c);
+            tidesdb_column_family_t *cf = tidesdb_get_column_family(db2, name);
+            ASSERT_TRUE(cf != NULL);
+
+            tidesdb_txn_t *txn = NULL;
+            ASSERT_EQ(tidesdb_txn_begin_with_isolation(db2, TDB_ISOLATION_READ_COMMITTED, &txn),
+                      0);
+            char key[64];
+            snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+            uint8_t *value = NULL;
+            size_t value_size = 0;
+            ASSERT_EQ(tidesdb_txn_get(txn, cf, (uint8_t *)key, strlen(key) + 1,
+                                      &value, &value_size),
+                      0);
+            ASSERT_TRUE(value != NULL);
+            ASSERT_EQ(value_size, strlen(post_recovery_val) + 1);
+            ASSERT_EQ(memcmp(value, post_recovery_val, value_size), 0);
+            free(value);
+            tidesdb_txn_free(txn);
+        }
+        ASSERT_EQ(tidesdb_close(db2), 0);
+    }
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+}
+
+/* child workload for the compaction interaction variant.  writes enough data
+ * to produce SSTables, crashes mid-commit, and lets the parent trigger
+ * compaction during verification. */
+static void partial_commit_compaction_child_workload(void)
+{
+    tidesdb_config_t config = tidesdb_default_config();
+    config.db_path = (char *)PARTIAL_COMMIT_DB_PATH;
+    config.log_level = TDB_LOG_ERROR;
+    config.unified_memtable = 0;
+    config.num_flush_threads = 2;
+    config.num_compaction_threads = 2;
+
+    tidesdb_t *db = NULL;
+    if (tidesdb_open(&config, &db) != 0) _exit(2);
+
+    const int tiny_buffer = 4096;
+    tidesdb_column_family_t *cfs[PARTIAL_COMMIT_NUM_CFS];
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        tidesdb_column_family_config_t cf_config = tidesdb_default_column_family_config();
+        cf_config.write_buffer_size = tiny_buffer;
+        cf_config.compression_algorithm = TDB_COMPRESS_NONE;
+        cf_config.sync_mode = TDB_SYNC_FULL;
+        /* low trigger to force multiple SSTables at L0 → compaction */
+        cf_config.l1_file_count_trigger = 2;
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        if (tidesdb_create_column_family(db, name, &cf_config) != 0) _exit(3);
+        cfs[c] = tidesdb_get_column_family(db, name);
+        if (!cfs[c]) _exit(4);
+    }
+
+    /* write enough data to produce multiple SSTables per CF */
+    for (int i = 0; i < 100; i++)
+    {
+        for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+        {
+            tidesdb_txn_t *txn = NULL;
+            if (tidesdb_txn_begin(db, &txn) != 0) _exit(5);
+            char key[64], val[128];
+            snprintf(key, sizeof(key), "sst_%d_%d", c, i);
+            snprintf(val, sizeof(val), "sst_value_%d_%d_padding_data_for_buffer_fill", c, i);
+            if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                                (uint8_t *)val, strlen(val) + 1, 0) != 0)
+                _exit(6);
+            if (tidesdb_txn_commit(txn) != 0) _exit(7);
+            tidesdb_txn_free(txn);
+        }
+    }
+
+    /* write baseline for atomicity check */
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        tidesdb_txn_t *txn = NULL;
+        if (tidesdb_txn_begin(db, &txn) != 0) _exit(5);
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_OLD,
+                            strlen(PARTIAL_COMMIT_VAL_OLD) + 1, 0) != 0)
+            _exit(6);
+        if (tidesdb_txn_commit(txn) != 0) _exit(7);
+        tidesdb_txn_free(txn);
+    }
+
+    /* arm crash hook and commit multi-CF transaction */
+    g_partial_crash_cf_index = 0;
+    g_partial_crash_hit_count = 0;
+    g_partial_crash_after_hits = 0;
+    tdb_crash_hook_fn = partial_commit_crash_hook;
+
+    tidesdb_txn_t *txn = NULL;
+    if (tidesdb_txn_begin(db, &txn) != 0) _exit(8);
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        if (tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                            (uint8_t *)PARTIAL_COMMIT_VAL_NEW,
+                            strlen(PARTIAL_COMMIT_VAL_NEW) + 1, 0) != 0)
+            _exit(9);
+    }
+    tidesdb_txn_commit(txn);
+    tidesdb_txn_free(txn);
+
+    _exit(1);
+}
+
+/* test 6: compaction interaction after partial recovery.  documents edge
+ * case 5: post-recovery compaction must not break cross-CF consistency.
+ * verifies that after reopening (with compaction threads) and writing more
+ * data, the partial-commit pattern is preserved and no data is lost. */
+static void test_crash_recovery_compaction_interaction(void)
+{
+    if (is_running_under_qemu())
+    {
+        printf("  SKIPPED (QEMU emulation)\n");
+        return;
+    }
+
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+
+    char *child_argv[] = {(char *)g_test_argv0, (char *)"__partial_commit_compaction_child", NULL};
+    int exit_code = tdb_spawn_wait(g_test_argv0, child_argv);
+    ASSERT_EQ(exit_code, 0);
+
+    /* reopen with compaction enabled */
+    tidesdb_config_t config = tidesdb_default_config();
+    config.db_path = (char *)PARTIAL_COMMIT_DB_PATH;
+    config.log_level = TDB_LOG_ERROR;
+    config.num_flush_threads = 2;
+    config.num_compaction_threads = 2;
+
+    tidesdb_t *db = NULL;
+    ASSERT_EQ(tidesdb_open(&config, &db), 0);
+    ASSERT_TRUE(db != NULL);
+
+    tidesdb_column_family_t *cfs[PARTIAL_COMMIT_NUM_CFS];
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        char name[32];
+        snprintf(name, sizeof(name), "pcf_%d", c);
+        cfs[c] = tidesdb_get_column_family(db, name);
+        ASSERT_TRUE(cfs[c] != NULL);
+    }
+
+    /* write more data to trigger compaction */
+    for (int i = 0; i < 50; i++)
+    {
+        for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+        {
+            tidesdb_txn_t *txn = NULL;
+            ASSERT_EQ(tidesdb_txn_begin(db, &txn), 0);
+            char key[64], val[128];
+            snprintf(key, sizeof(key), "post_%d_%d", c, i);
+            snprintf(val, sizeof(val), "post_recovery_value_%d_%d_padding", c, i);
+            ASSERT_EQ(tidesdb_txn_put(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                                      (uint8_t *)val, strlen(val) + 1, 0),
+                      0);
+            ASSERT_EQ(tidesdb_txn_commit(txn), 0);
+            tidesdb_txn_free(txn);
+        }
+    }
+
+    /* verify all SST-fill keys are present in all CFs */
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        tidesdb_txn_t *txn = NULL;
+        ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_READ_COMMITTED, &txn), 0);
+        for (int i = 0; i < 100; i++)
+        {
+            char key[64], expected_val[128];
+            snprintf(key, sizeof(key), "sst_%d_%d", c, i);
+            snprintf(expected_val, sizeof(expected_val),
+                     "sst_value_%d_%d_padding_data_for_buffer_fill", c, i);
+            uint8_t *value = NULL;
+            size_t value_size = 0;
+            ASSERT_EQ(tidesdb_txn_get(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                                      &value, &value_size),
+                      0);
+            ASSERT_TRUE(value != NULL);
+            ASSERT_EQ(value_size, strlen(expected_val) + 1);
+            ASSERT_EQ(memcmp(value, expected_val, value_size), 0);
+            free(value);
+        }
+        tidesdb_txn_free(txn);
+    }
+
+    /* verify the atomicity violation still shows the same pattern:
+     * CF[0] has NEW, CF[1] has OLD -- compaction must not have changed this */
+    int new_count = 0;
+    for (int c = 0; c < PARTIAL_COMMIT_NUM_CFS; c++)
+    {
+        tidesdb_txn_t *txn = NULL;
+        ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_READ_COMMITTED, &txn), 0);
+        char key[64];
+        snprintf(key, sizeof(key), "%s_%d", PARTIAL_COMMIT_KEY_PREFIX, c);
+        uint8_t *value = NULL;
+        size_t value_size = 0;
+        ASSERT_EQ(tidesdb_txn_get(txn, cfs[c], (uint8_t *)key, strlen(key) + 1,
+                                  &value, &value_size),
+                  0);
+        ASSERT_TRUE(value != NULL);
+        if (value_size == strlen(PARTIAL_COMMIT_VAL_NEW) + 1 &&
+            memcmp(value, PARTIAL_COMMIT_VAL_NEW, value_size) == 0)
+        {
+            new_count++;
+        }
+        free(value);
+        tidesdb_txn_free(txn);
+    }
+    ASSERT_TRUE(new_count > 0 && new_count < PARTIAL_COMMIT_NUM_CFS);
+
+    ASSERT_EQ(tidesdb_close(db), 0);
+    (void)remove_directory(PARTIAL_COMMIT_DB_PATH);
+}
+
 int main(int argc, char **argv)
 {
     g_test_argv0 = argv[0];
@@ -30427,6 +31355,33 @@ int main(int argc, char **argv)
     {
         crash_single_delete_child_workload();
         return 1; /* workload _exit()s, this is unreachable */
+    }
+
+    /* the partial-commit crash recovery tests re-exec this binary as crash children */
+    if (argc >= 5 && strcmp(argv[1], PARTIAL_COMMIT_CHILD_ARG) == 0)
+    {
+        partial_commit_child_workload(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
+        return 1;
+    }
+    if (argc >= 2 && strcmp(argv[1], "__partial_commit_flush_child") == 0)
+    {
+        partial_commit_flush_child_workload();
+        return 1;
+    }
+    if (argc >= 2 && strcmp(argv[1], "__partial_commit_stress_child") == 0)
+    {
+        partial_commit_stress_child_workload();
+        return 1;
+    }
+    if (argc >= 2 && strcmp(argv[1], "__partial_commit_compaction_child") == 0)
+    {
+        partial_commit_compaction_child_workload();
+        return 1;
+    }
+    if (argc >= 2 && strcmp(argv[1], "__unified_atomic_child") == 0)
+    {
+        unified_atomic_child_workload();
+        return 1;
     }
 
     INIT_TEST_FILTER(argc, argv);
@@ -30456,6 +31411,12 @@ int main(int argc, char **argv)
     RUN_TEST(test_multi_cf_transaction_recovery_comprehensive, tests_passed);
     RUN_TEST(test_crash_recovery_no_clean_close, tests_passed);
     RUN_TEST(test_crash_single_delete_replay, tests_passed);
+    RUN_TEST(test_crash_recovery_multi_cf_partial_commit, tests_passed);
+    RUN_TEST(test_crash_recovery_multi_cf_unified_atomic, tests_passed);
+    RUN_TEST(test_crash_recovery_multi_cf_with_flush, tests_passed);
+    RUN_TEST(test_crash_recovery_multi_cf_stress, tests_passed);
+    RUN_TEST(test_crash_recovery_post_recovery_writes, tests_passed);
+    RUN_TEST(test_crash_recovery_compaction_interaction, tests_passed);
     RUN_TEST(test_iterator_basic, tests_passed);
     RUN_TEST(test_stats, tests_passed);
     RUN_TEST(test_stats_comprehensive, tests_passed);

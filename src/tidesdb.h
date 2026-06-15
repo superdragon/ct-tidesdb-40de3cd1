@@ -33,6 +33,25 @@
 #include "queue.h"
 #include "skip_list.h"
 
+/* crash hook infrastructure for regression testing.
+ * when TIDESDB_TEST_CRASH_HOOKS is defined (test builds only), TDB_CRASH_CHECK
+ * invokes a user-supplied callback at named instrumentation points.  the callback
+ * can inspect the point name and per-CF index, and may call _exit() to simulate a
+ * hard crash at a precise location in the commit/recovery path.  in production
+ * builds the macro compiles to nothing. */
+#ifdef TIDESDB_TEST_CRASH_HOOKS
+typedef void (*tdb_crash_hook_fn_t)(const char *point, int cf_index);
+extern tdb_crash_hook_fn_t tdb_crash_hook_fn;
+#define TDB_CRASH_CHECK(point, cf_index)               \
+    do                                                  \
+    {                                                   \
+        if (tdb_crash_hook_fn)                          \
+            tdb_crash_hook_fn((point), (cf_index));     \
+    } while (0)
+#else
+#define TDB_CRASH_CHECK(point, cf_index) ((void)0)
+#endif
+
 /* logging levels for TDB_DEBUG_LOG */
 typedef enum
 {

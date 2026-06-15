@@ -587,6 +587,9 @@ add_custom_command(TARGET tidesdb POST_BUILD
 if(TIDESDB_BUILD_TESTS) # enable building tests and benchmarks
     enable_testing()
 
+    # enable crash hook instrumentation in the library for regression tests
+    target_compile_definitions(tidesdb PRIVATE TIDESDB_TEST_CRASH_HOOKS)
+
     # benchmark configuration variables (can be overridden at build time with -D flags)
     if(NOT DEFINED BENCH_NUM_OPERATIONS)
         set(BENCH_NUM_OPERATIONS 10000000)
@@ -714,6 +717,8 @@ if(TIDESDB_BUILD_TESTS) # enable building tests and benchmarks
     add_executable(sha256_tests test/sha256__tests.c)
     add_executable(hmac_sha256_tests test/hmac_sha256__tests.c)
     add_executable(tidesdb_tests test/tidesdb__tests.c)
+    # enable crash hook instrumentation for regression tests (library + test binary)
+    target_compile_definitions(tidesdb_tests PRIVATE TIDESDB_TEST_CRASH_HOOKS)
     if(TIDESDB_WITH_S3)
         target_compile_definitions(tidesdb_tests PRIVATE TIDESDB_WITH_S3)
         target_compile_definitions(objstore_tests PRIVATE TIDESDB_WITH_S3)
